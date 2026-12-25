@@ -1,0 +1,67 @@
+name: Muse video analysis
+
+# Runs one video analysis for the Muse API in the Media Hub.
+# The Hub never sends secrets as workflow inputs: this job fetches a short-lived
+# signed media link, then posts its report back with a per-job token.
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Analysis id from the Media Hub"
+        required: true
+        type: string
+      base_url:
+        description: "Public base URL of the analysis API (e.g. https://ai.example.com)"
+        required: true
+        type: string
+      profile:
+        description: "short_screen or long_screen"
+        required: false
+        default: "auto"
+        type: string
+      duration_sec:
+        description: "Known duration in seconds (0 = unknown)"
+        required: false
+        default: "0"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: muse-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+jobs:
+  analyse:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check tools
+        run: |
+          set -euo pipefail
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+          python3 --version
+
+      - name: Analyse
+        env:
+          MUSE_JOB_ID: ${{ inputs.job_id }}
+          MUSE_BASE_URL: ${{ inputs.base_url }}
+          MUSE_PROFILE: ${{ inputs.profile }}
+          MUSE_DURATION: ${{ inputs.duration_sec }}
+          MUSE_RUNNER_SECRET: ${{ secrets.MUSE_RUNNER_SECRET }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MUSE_RUNNER_SECRET:-}" ]; then
+            echo "::error::The MUSE_RUNNER_SECRET secret is missing on this repository."
+            exit 1
+          fi
+          python3 muse_analyse.py --job "${MUSE_JOB_ID}" --base "${MUSE_BASE_URL%/}" --profile "${MUSE_PROFILE}" --duration "${MUSE_DURATION}"
