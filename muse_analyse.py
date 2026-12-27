@@ -5,12 +5,17 @@ Runs on a GitHub Actions runner: fetches a signed media link from the Media Hub,
 measures the video with FFmpeg, builds two contact sheets and (only when YouTube
 had no captions) transcribes with Groq, then posts one small report back.
 
-Nothing secret is printed: the media URL, the runner secret and the result token
-stay in memory.
+Every expected failure is reported to /v1/internal/jobs/<id>/failure with a stage,
+stable error code, an owner (github_runner, muse_hub, vps, or external), and an
+action. The workflow has a second, inline failure callback for failures before
+this file can start. No signed media URL, runner secret, failure token, or result
+token is printed.
 """
 import argparse
 import base64
+import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -19,20 +24,61 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
-ANALYSIS_VERSION = "muse-runner/1.0.0"
-UA = "MediaHub-MuseRunner/1.0"
+ANALYSIS_VERSION = "muse-runner/1.1.0"
+UA = "MediaHub-MuseRunner/1.1"
 SHORT_CUT_SECONDS = 5.0
 LONG_HOOK_SECONDS = 30.0
 
+# The top-level handler uses this to report errors even when main() did not get
+# far enough to return a context or a result token.
+RUNTIME = {"job_id": "", "base_url": "", "runner_secret": "", "failure_token": "", "result_token": ""}
+
+
+class RunnerError(Exception):
+    """An error safe to send to Muse and to the Actions log."""
+
+    def __init__(self, stage, code, message, source="github_runner", action=""):
+        super().__init__(message)
+        self.stage = stage
+        self.code = code
+        self.message = clean(message)
+        self.source = source
+        self.action = clean(action)
+
+    def payload(self):
+        return {"stage": self.stage, "code": self.code, "message": self.message,
+                "source": self.source, "action": self.action}
+
+
+def clean(value, limit=900):
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or "")).strip()
+    return text[:limit]
+
 
 def log(message):
-    print(message, flush=True)
+    print(clean(message, 1200), flush=True)
 
 
-def api(url, data=None, headers=None, method=None, timeout=120):
+def _response_error(raw):
+    try:
+        doc = json.loads(raw.decode("utf-8", "replace"))
+        error = doc.get("error") if isinstance(doc, dict) else None
+        if isinstance(error, dict):
+            return clean(error.get("code"), 100), clean(error.get("message"), 500)
+        if isinstance(doc, dict):
+            return "", clean(doc.get("message"), 500)
+    except (ValueError, AttributeError):
+        pass
+    return "", ""
+
+
+def api(url, data=None, headers=None, method=None, timeout=120, *,
+        stage="hub_context", code="HUB_CONTEXT_FAILED", action=""):
+    """Call a JSON Hub endpoint and turn transport/HTTP failures into RunnerError."""
     body = None if data is None else json.dumps(data).encode("utf-8")
     req = urllib.request.Request(url, data=body, method=method or ("POST" if body else "GET"))
     req.add_header("User-Agent", UA)
@@ -40,30 +86,73 @@ def api(url, data=None, headers=None, method=None, timeout=120):
         req.add_header("Content-Type", "application/json")
     for name, value in (headers or {}).items():
         req.add_header(name, value)
+    host = urllib.parse.urlsplit(url).hostname or "Muse Hub"
     try:
         with urllib.request.urlopen(req, timeout=timeout) as res:
             raw = res.read()
-            return json.loads(raw.decode("utf-8")) if raw else {}
+            if not raw:
+                return {}
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError) as err:
+                raise RunnerError(stage, code, f"Muse Hub returned invalid JSON during {stage.replace('_', ' ')}. Check the VPS Muse service and its logs.", "muse_hub", action or "Restart or inspect the Muse service on the VPS; do not retry the video download first.") from err
+            if not isinstance(doc, dict):
+                raise RunnerError(stage, code, "Muse Hub returned an unexpected JSON response. Check the VPS Muse service.", "muse_hub", action or "Inspect the Muse service response and logs on the VPS.")
+            return doc
     except urllib.error.HTTPError as err:
-        detail = err.read()[:400].decode("utf-8", "replace")
-        raise SystemExit(f"API error {err.code}: {detail}")
+        raw = err.read()[:2000]
+        hub_code, hub_message = _response_error(raw)
+        suffix = f" Hub error: {hub_code}: {hub_message}" if hub_message else ""
+        if err.code in (401, 403):
+            if stage == "result_delivery":
+                raise RunnerError(stage, "RESULT_AUTH_FAILED", f"Muse Hub rejected the result token (HTTP {err.code}). The runner could not deliver its report.{suffix}", "github_runner", "Check that the runner received a fresh context and that the Hub job has not expired; then rerun the workflow.") from err
+            raise RunnerError(stage, "HUB_AUTH_FAILED", f"Muse Hub rejected the GitHub runner credentials (HTTP {err.code}).{suffix}", "github_runner", "Make the GitHub repository secret MUSE_RUNNER_SECRET match the runner secret in the Muse setup page, then resync the workflow.") from err
+        if err.code in (404, 410):
+            raise RunnerError(stage, "HUB_JOB_UNAVAILABLE" if stage != "result_delivery" else "RESULT_DELIVERY_FAILED", f"Muse Hub could not find an active job for this run (HTTP {err.code}).{suffix}", "muse_hub", "Start a new analysis. If this repeats, check the Muse job cleanup/TTL settings on the VPS.") from err
+        if err.code >= 500:
+            raise RunnerError(stage, "HUB_UNAVAILABLE" if stage != "result_delivery" else "RESULT_DELIVERY_FAILED", f"Muse Hub/VPS returned HTTP {err.code} during {stage.replace('_', ' ')}.{suffix}", "muse_hub", "Check the Muse service, reverse proxy, and VPS logs; this is a Hub/VPS error, not an FFmpeg error.") from err
+        raise RunnerError(stage, code, f"Muse Hub returned HTTP {err.code} during {stage.replace('_', ' ')}.{suffix}", "muse_hub", action or "Read the Hub error code and message, then correct the Muse configuration or start a new analysis.") from err
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as err:
+        reason = clean(getattr(err, "reason", err), 240)
+        if stage == "result_delivery":
+            raise RunnerError(stage, "RESULT_DELIVERY_FAILED", f"The GitHub Actions runner could not reach Muse Hub/VPS to deliver the result ({reason}). Check the public base URL, DNS, Caddy, and VPS firewall.", "github_runner", "Verify that the GitHub runner can reach the Muse public URL and that the VPS is online; the analysis itself may have completed.") from err
+        raise RunnerError(stage, "HUB_CONNECTIVITY_FAILED", f"The GitHub Actions runner could not reach Muse Hub/VPS at {host} ({reason}). Check the Muse public base URL, DNS, Caddy, and VPS firewall.", "github_runner", "Test the saved Muse public URL from the Actions runner and inspect the VPS proxy/firewall; do not blame the video or FFmpeg.") from err
 
 
-def run(cmd, timeout=3600, check=True):
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    if check and proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or "")[-600:]
-        raise RuntimeError(f"{' '.join(cmd[:4])} failed: {tail}")
+def run(cmd, timeout=3600, *, stage="ffmpeg_analysis", code="FFMPEG_ANALYSIS_FAILED", action="Check the FFmpeg command and the Actions log; rerun after the runner tools are healthy."):
+    """Run a required tool. Required FFmpeg passes never silently accept a partial result."""
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except FileNotFoundError as err:
+        raise RunnerError("tool_provisioning", "TOOL_PROVISIONING_FAILED", f"{cmd[0]} is not installed on the GitHub Actions runner. The workflow must install FFmpeg/ffprobe before analysis.", "github_runner", "Update the workflow's Install FFmpeg step, verify apt can reach Ubuntu repositories, and rerun the Actions job.") from err
+    except subprocess.TimeoutExpired as err:
+        raise RunnerError(stage, code, f"{cmd[0]} exceeded its {timeout}-second limit during {stage.replace('_', ' ')}.", "github_runner", action) from err
+    except OSError as err:
+        raise RunnerError(stage, code, f"Could not execute {cmd[0]} on the GitHub Actions runner: {clean(err, 240)}", "github_runner", action) from err
+    if proc.returncode != 0:
+        tail = clean((proc.stderr or proc.stdout or "")[-700:], 700)
+        raise RunnerError(stage, code, f"{cmd[0]} exited with code {proc.returncode} during {stage.replace('_', ' ')}: {tail}", "github_runner", action)
     return proc
 
 
 def probe(path):
-    out = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)]).stdout
-    doc = json.loads(out or "{}")
+    out = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+              stage="ffprobe", code="FFMPEG_PROBE_FAILED", action="Check that ffprobe is installed and that the downloaded file is a complete video.").stdout
+    try:
+        doc = json.loads(out or "{}")
+    except ValueError as err:
+        raise RunnerError("ffprobe", "FFMPEG_PROBE_FAILED", "ffprobe returned invalid JSON; refusing to guess video metadata.", "github_runner", "Check the ffprobe version and the media file in the Actions log.") from err
     streams = doc.get("streams") or []
     video = next((s for s in streams if s.get("codec_type") == "video"), {})
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
-    duration = float((doc.get("format") or {}).get("duration") or video.get("duration") or 0)
+    if not video or not video.get("width") or not video.get("height"):
+        raise RunnerError("ffprobe", "FFMPEG_PROBE_FAILED", "ffprobe found no usable video stream; refusing to report a partial analysis.", "github_runner", "Check that the media download is complete and contains a video stream, then rerun.")
+    try:
+        duration = float((doc.get("format") or {}).get("duration") or video.get("duration") or 0)
+    except (TypeError, ValueError) as err:
+        raise RunnerError("ffprobe", "FFMPEG_PROBE_FAILED", "ffprobe returned an invalid video duration.", "github_runner", "Check the media file and ffprobe output in the Actions log, then rerun.") from err
+    if not math.isfinite(duration):
+        raise RunnerError("ffprobe", "FFMPEG_PROBE_FAILED", "ffprobe returned a non-finite video duration.", "github_runner", "Check the media file and ffprobe output in the Actions log, then rerun.")
     fps = 0.0
     rate = str(video.get("avg_frame_rate") or "0/0")
     if "/" in rate:
@@ -72,6 +161,8 @@ def probe(path):
             fps = float(num) / float(den) if float(den) else 0.0
         except ValueError:
             fps = 0.0
+    if not math.isfinite(fps):
+        fps = 0.0
     return {
         "duration_sec": round(duration, 3),
         "width": video.get("width"),
@@ -84,7 +175,7 @@ def probe(path):
 
 
 def visual_pass(path, duration, workdir):
-    """One decode pass: cut points, black frames and frozen stretches."""
+    """One required decode pass: cut points, black frames and frozen stretches."""
     sample_fps = 5 if duration <= 1200 else 2
     width = 640 if duration <= 1200 else 480
     scenes_file = workdir / "scenes.txt"
@@ -100,7 +191,7 @@ def visual_pass(path, duration, workdir):
         "-map", "[s1]", "-f", "null", "/dev/null",
         "-map", "[s2]", "-f", "null", "/dev/null",
         "-map", "[s3]", "-f", "null", "/dev/null",
-    ], timeout=3000, check=False)
+    ], timeout=3000)
     text = proc.stderr or ""
     cuts = []
     if scenes_file.exists():
@@ -134,7 +225,7 @@ def audio_pass(path):
         "-filter_complex", graph,
         "-map", "[o1]", "-f", "null", "/dev/null",
         "-map", "[o2]", "-f", "null", "/dev/null",
-    ], timeout=3000, check=False)
+    ], timeout=3000)
     text = proc.stderr or ""
     silence = []
     starts = [float(x) for x in re.findall(r"silence_start:\s*(-?[0-9.]+)", text)]
@@ -150,6 +241,8 @@ def audio_pass(path):
     m = re.search(r"Peak:\s*(-?[0-9.]+)\s*dBFS", summary)
     if m:
         peak = float(m.group(1))
+    if loudness is None or peak is None:
+        raise RunnerError("ffmpeg_analysis", "FFMPEG_ANALYSIS_FAILED", "FFmpeg did not produce a complete ebur128 loudness/peak summary; refusing to report partial audio metrics.", "github_runner", "Check the FFmpeg build and the complete Actions log, then rerun the analysis.")
     return {"silence": silence, "loudness_lufs": loudness, "peak_dbfs": peak}
 
 
@@ -170,14 +263,20 @@ def pct(values, part):
 
 
 def spread(start, end, count):
-    span = max(0.2, end - start)
+    # Never invent timestamps past EOF. Very short videos need overlapping
+    # hook/body samples rather than a fabricated one-second tail.
+    span = max(0.0, end - start)
+    if span <= 0:
+        return [round(start, 3) for _ in range(count)]
     return [round(start + span * (i + 0.5) / count, 3) for i in range(count)]
 
 
 def grab(path, time_sec, dest, width=480, height=270):
     run(["ffmpeg", "-y", "-v", "error", "-ss", str(max(0.0, time_sec)), "-i", str(path), "-frames:v", "1",
          "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black",
-         "-q:v", "3", str(dest)], timeout=120, check=False)
+         "-q:v", "3", str(dest)], timeout=120, stage="contact_sheets", code="FFMPEG_SHEET_FAILED")
+    if not dest.is_file() or dest.stat().st_size == 0:
+        raise RunnerError("contact_sheets", "FFMPEG_SHEET_FAILED", f"FFmpeg did not create the requested frame at {time_sec}s.", "github_runner", "Check the FFmpeg frame extraction errors in the Actions log and rerun.")
 
 
 def sheet(path, times, workdir, name, cols):
@@ -185,34 +284,43 @@ def sheet(path, times, workdir, name, cols):
     for i, t in enumerate(times):
         cell = workdir / f"{name}-{i:02d}.jpg"
         grab(path, t, cell)
-        if cell.exists():
-            cells.append(cell)
-    if not cells:
-        return None
+        cells.append(cell)
+    if len(cells) != len(times) or not cells:
+        raise RunnerError("contact_sheets", "FFMPEG_SHEET_FAILED", "Not every requested contact-sheet frame was produced.", "github_runner", "Do not accept a partial contact sheet; fix FFmpeg and rerun.")
     rows = (len(cells) + cols - 1) // cols
-    first = cells[0]
     dest = workdir / f"{name}-sheet.jpg"
     run(["ffmpeg", "-y", "-v", "error", "-framerate", "1", "-i", str(workdir / f"{name}-%02d.jpg"),
-         "-vf", f"tile={cols}x{rows}", "-frames:v", "1", "-q:v", "4", str(dest)], timeout=300, check=False)
-    return dest if dest.exists() else None
+         "-vf", f"tile={cols}x{rows}", "-frames:v", "1", "-q:v", "4", str(dest)], timeout=300,
+        stage="contact_sheets", code="FFMPEG_SHEET_FAILED")
+    if not dest.is_file() or dest.stat().st_size == 0:
+        raise RunnerError("contact_sheets", "FFMPEG_SHEET_FAILED", "FFmpeg did not create a complete contact sheet.", "github_runner", "Check the contact-sheet FFmpeg command in the Actions log and rerun.")
+    return dest
 
 
 def groq_transcribe(media, segments, workdir):
     key = os.environ.get("GROQ_API_KEY", "").strip()
     if not key:
-        return None, ["GROQ_API_KEY is missing, so no transcript could be made."]
+        return None, ["GROQ_API_KEY is missing, so no transcript could be made. Add the optional Groq secret if speech-to-text is required."]
     out = []
     warnings = []
     for index, (start, length) in enumerate(segments):
         audio = workdir / f"asr-{index}.mp3"
         run(["ffmpeg", "-y", "-v", "error", "-ss", str(start), "-t", str(length), "-i", str(media),
-             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "64k", str(audio)], timeout=600)
-        if not audio.exists() or audio.stat().st_size < 1024:
-            continue
+             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "64k", str(audio)],
+            timeout=600, stage="speech_audio", code="FFMPEG_ANALYSIS_FAILED")
+        if not audio.is_file() or audio.stat().st_size < 1024:
+            raise RunnerError("speech_audio", "FFMPEG_ANALYSIS_FAILED", "FFmpeg did not create a usable audio clip for speech-to-text.", "github_runner", "Check the FFmpeg audio extraction command and rerun; no partial transcript will be reported as complete.")
         try:
             doc = groq_call(audio, key)
-        except Exception as err:  # noqa: BLE001 - reported as a warning, not a failed analysis
-            warnings.append(f"Groq failed for {start:.0f}s: {str(err)[:160]}")
+        except urllib.error.HTTPError as err:
+            err.read()
+            if err.code in (401, 403):
+                warnings.append(f"GROQ_AUTH_FAILED: Groq rejected the optional API key (HTTP {err.code}). Update GROQ_API_KEY if a transcript is required.")
+            else:
+                warnings.append(f"GROQ_REQUEST_FAILED: Groq returned HTTP {err.code}; the rest of the analysis can still be used.")
+            continue
+        except Exception as err:  # noqa: BLE001 - optional ASR is a warning, not a failed video analysis
+            warnings.append(f"GROQ_CONNECTIVITY_FAILED: {clean(err, 180)}; the rest of the analysis can still be used.")
             continue
         for seg in doc.get("segments") or []:
             text = str(seg.get("text") or "").strip()
@@ -221,7 +329,7 @@ def groq_transcribe(media, segments, workdir):
             out.append({"start": round(float(seg.get("start") or 0) + start, 3),
                         "end": round(float(seg.get("end") or 0) + start, 3), "text": text})
         if doc.get("language") and not out:
-            warnings.append("Groq returned no text.")
+            warnings.append("GROQ_EMPTY_RESULT: Groq returned no text; no transcript was attached.")
     if not out:
         return None, warnings
     return {"language": "", "source": "groq_asr", "segments": out}, warnings
@@ -247,6 +355,40 @@ def groq_call(audio_path, key):
         return json.loads(res.read().decode("utf-8"))
 
 
+def validate_base(base):
+    parts = urllib.parse.urlsplit(base)
+    host = (parts.hostname or "").lower()
+    valid = parts.scheme in ("http", "https") and bool(parts.netloc) and not parts.username and not parts.password and not parts.query and not parts.fragment
+    local_http = parts.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")
+    if not valid or (parts.scheme == "http" and not local_http):
+        raise RunnerError("runner_startup", "RUNNER_CONFIG_ERROR", "MUSE_BASE_URL must be an HTTPS origin without credentials, query, or fragment (HTTP is allowed only for local tests).", "github_runner", "Correct the base_url input on the Muse setup page and dispatch a new analysis.")
+
+
+def download_media(media_url, destination, expected_bytes):
+    parts = urllib.parse.urlsplit(media_url)
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+        raise RunnerError("media_download", "MEDIA_DOWNLOAD_FAILED", "Muse Hub returned an invalid signed media URL.", "muse_hub", "Start a new analysis so the VPS issues a fresh context and media link.")
+    try:
+        req = urllib.request.Request(media_url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=1800) as res, open(destination, "wb") as fh:
+            shutil.copyfileobj(res, fh, 1024 * 256)
+    except urllib.error.HTTPError as err:
+        err.read()
+        if err.code in (401, 403):
+            raise RunnerError("media_download", "MEDIA_AUTH_FAILED", f"Muse Hub rejected the signed media link (HTTP {err.code}).", "muse_hub", "Start a new analysis for a fresh signed link; if it repeats, check the VPS file permissions and media TTL.") from err
+        if err.code in (404, 410):
+            raise RunnerError("media_download", "MEDIA_EXPIRED", f"The downloaded media is missing or expired on Muse Hub/VPS (HTTP {err.code}).", "muse_hub", "Start a new analysis; check the VPS media cleanup and TTL settings if this happens immediately.") from err
+        raise RunnerError("media_download", "MEDIA_DOWNLOAD_FAILED", f"Muse Hub/VPS returned HTTP {err.code} while downloading the media.", "muse_hub", "Inspect the VPS Muse file storage and reverse-proxy logs; this is not a GitHub FFmpeg failure.") from err
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as err:
+        reason = clean(getattr(err, "reason", err), 240)
+        raise RunnerError("media_download", "HUB_CONNECTIVITY_FAILED", f"The GitHub Actions runner could not download media from Muse Hub/VPS ({reason}). Check DNS, Caddy, TLS, and the VPS firewall.", "github_runner", "Test the saved Muse public URL from the Actions runner and inspect VPS connectivity; do not treat this as an FFmpeg error.") from err
+    if not destination.is_file() or destination.stat().st_size == 0:
+        raise RunnerError("media_download", "MEDIA_DOWNLOAD_FAILED", "The media download produced an empty file.", "muse_hub", "Check VPS storage and start a new analysis.")
+    actual = destination.stat().st_size
+    if expected_bytes and actual != expected_bytes:
+        raise RunnerError("media_download", "MEDIA_DOWNLOAD_FAILED", f"The media download is incomplete: expected {expected_bytes} bytes but received {actual}.", "muse_hub", "Check VPS storage/proxy buffering and start a new analysis; do not analyse a truncated file.")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--job", required=True)
@@ -255,33 +397,62 @@ def main():
     parser.add_argument("--duration", default="0")
     args = parser.parse_args()
 
-    secret = os.environ.get("MUSE_RUNNER_SECRET", "").strip()
-    if not secret:
-        raise SystemExit("MUSE_RUNNER_SECRET is missing")
-    base = args.base.rstrip("/")
+    RUNTIME.update({"job_id": args.job, "base_url": args.base.rstrip("/"), "runner_secret": os.environ.get("MUSE_RUNNER_SECRET", "").strip(), "failure_token": os.environ.get("MUSE_FAILURE_TOKEN", "").strip(), "result_token": ""})
+    if not re.fullmatch(r"[A-Za-z0-9_-]{3,160}", args.job):
+        raise RunnerError("runner_startup", "RUNNER_CONFIG_ERROR", "The Muse job id is missing or has an invalid format.", "github_runner", "Check the job_id workflow input and dispatch the analysis again.")
+    base = RUNTIME["base_url"]
+    validate_base(base)
+    if not RUNTIME["runner_secret"]:
+        raise RunnerError("runner_startup", "HUB_AUTH_FAILED", "MUSE_RUNNER_SECRET is missing on the GitHub repository.", "github_runner", "Add MUSE_RUNNER_SECRET using the Muse setup page's Write workflow and secrets action, then rerun.")
 
     log(f"[muse] job {args.job}: asking the Hub for the media")
-    ctx = api(f"{base}/v1/internal/jobs/{args.job}/context", data={}, headers={"x-muse-runner": secret}, timeout=60)
-    job = ctx["job"]
+    ctx = api(f"{base}/v1/internal/jobs/{args.job}/context", data={}, headers={"x-muse-runner": RUNTIME["runner_secret"]}, timeout=60,
+              stage="hub_context", code="HUB_CONTEXT_FAILED", action="Check the runner secret, Muse public URL, and VPS Muse service; then rerun.")
+    if ctx.get("ok") is not True:
+        raise RunnerError("hub_context", "HUB_CONTEXT_FAILED", "Muse Hub did not confirm a valid analysis context.", "muse_hub", "Read the Hub error and correct the Muse configuration before rerunning.")
+    try:
+        job = ctx["job"]
+        media_context = ctx["media"]
+        if not isinstance(job, dict) or not isinstance(media_context, dict):
+            raise TypeError("job/media must be objects")
+        media_ref = media_context["url"]
+        result_token = ctx["result_token"]
+        expected_bytes = int(media_context.get("bytes") or 0)
+    except (KeyError, TypeError, ValueError, AttributeError) as err:
+        raise RunnerError("hub_context", "HUB_CONTEXT_FAILED", "Muse Hub returned an incomplete analysis context.", "muse_hub", "Check the VPS Muse service version and start a new analysis.") from err
+    if not isinstance(media_ref, str) or not media_ref.strip() or expected_bytes < 0:
+        raise RunnerError("hub_context", "HUB_CONTEXT_FAILED", "Muse Hub returned an invalid media reference or size.", "muse_hub", "Check the VPS media context and start a new analysis.")
+    if not isinstance(result_token, str) or not result_token:
+        raise RunnerError("hub_context", "HUB_CONTEXT_FAILED", "Muse Hub did not issue a result token.", "muse_hub", "Update and restart the Muse service on the VPS, then start a new analysis.")
+    RUNTIME["result_token"] = result_token
     profile = job.get("profile") or args.profile
-    media_url = ctx["media"]["url"]
-    result_token = ctx["result_token"]
+    try:
+        media_url = urllib.parse.urljoin(base + "/", media_ref)
+    except ValueError as err:
+        raise RunnerError("media_download", "MEDIA_DOWNLOAD_FAILED", "Muse Hub returned a malformed signed media URL.", "muse_hub", "Start a new analysis so the VPS issues a fresh media link.") from err
 
     workdir = Path(tempfile.mkdtemp(prefix="muse-"))
     media = workdir / "media.bin"
     try:
-        log(f"[muse] downloading {round(ctx['media']['bytes'] / 1048576, 1)} MB")
-        req = urllib.request.Request(media_url, headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=1800) as res, open(media, "wb") as fh:
-            shutil.copyfileobj(res, fh, 1024 * 256)
+        log(f"[muse] downloading {round(expected_bytes / 1048576, 1)} MB")
+        download_media(media_url, media, expected_bytes)
         info = probe(media)
-        duration = float(info.get("duration_sec") or job.get("duration_sec") or 0)
+        try:
+            duration = float(info.get("duration_sec") or job.get("duration_sec") or args.duration or 0)
+        except (TypeError, ValueError) as err:
+            raise RunnerError("ffprobe", "FFMPEG_PROBE_FAILED", "The video duration is invalid.", "github_runner", "Check the media metadata and ffprobe output in the Actions log, then rerun.") from err
+        if not math.isfinite(duration) or duration <= 0:
+            raise RunnerError("ffprobe", "FFMPEG_PROBE_FAILED", "The video duration could not be determined.", "github_runner", "Check that the downloaded media is complete and ffprobe can read its duration.")
         is_short = profile == "short_screen"
         warnings = []
 
         log(f"[muse] measuring ({round(duration, 1)}s, {info.get('width')}x{info.get('height')})")
         visual = visual_pass(media, duration, workdir)
-        audio = audio_pass(media) if info.get("has_audio") else {"silence": [], "loudness_lufs": None, "peak_dbfs": None}
+        if info.get("has_audio"):
+            audio = audio_pass(media)
+        else:
+            audio = {"silence": [], "loudness_lufs": None, "peak_dbfs": None}
+            warnings.append("No audio stream was present; audio metrics are unavailable.")
 
         cuts = visual["cuts"]
         shot_lengths = [round(b - a, 3) for a, b in zip([0.0] + cuts, cuts + [duration]) if b - a > 0.05]
@@ -303,7 +474,11 @@ def main():
         hook_end = min(duration, SHORT_CUT_SECONDS if is_short else LONG_HOOK_SECONDS)
         hook_times = spread(0.0, hook_end, 8)
         body_start = hook_end if is_short else 0.0
-        body_times = spread(body_start, max(body_start + 1.0, duration), 12)
+        if is_short and duration <= hook_end:
+            # The whole clip is the hook window. Overlap the body sheet inside
+            # the real duration instead of requesting frames after EOF.
+            body_start = max(0.0, duration - min(1.0, duration * 0.25))
+        body_times = spread(body_start, duration, 12)
         hook = sheet(media, hook_times, workdir, "hook", 4)
         body = sheet(media, body_times, workdir, "body", 4)
 
@@ -321,9 +496,8 @@ def main():
 
         sheets = {}
         for slot, path in (("hook", hook), ("body", body)):
-            if path and path.exists():
-                sheets[slot] = {"base64": base64.b64encode(path.read_bytes()).decode("ascii"),
-                                "times": hook_times if slot == "hook" else body_times}
+            sheets[slot] = {"base64": base64.b64encode(path.read_bytes()).decode("ascii"),
+                            "times": hook_times if slot == "hook" else body_times}
 
         speech_sec = 0.0
         if transcript:
@@ -360,20 +534,81 @@ def main():
         }
 
         log(f"[muse] {len(cuts)} cuts, {len(anomalies)} anomalies, sheets: {sorted(sheets)}")
-        api(f"{base}/v1/internal/jobs/{args.job}/result", data=result,
-            headers={"x-muse-result": result_token}, timeout=300)
+        reply = api(f"{base}/v1/internal/jobs/{args.job}/result", data=result,
+                    headers={"x-muse-result": RUNTIME["result_token"]}, timeout=300,
+                    stage="result_delivery", code="RESULT_DELIVERY_FAILED", action="Check Hub/VPS connectivity and job TTL, then rerun the result delivery without losing the Actions log.")
+        if reply.get("ok") is not True:
+            raise RunnerError("result_delivery", "RESULT_DELIVERY_FAILED", "Muse Hub did not confirm the analysis result (the response was empty or refused).", "muse_hub", "Read the Hub error, check the job state and result size, then rerun; do not assume delivery succeeded.")
         log("[muse] report delivered")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-if __name__ == "__main__":
+def report_failure(error):
+    """Best-effort callback; never hide the original error behind a callback error."""
+    job = RUNTIME.get("job_id", "")
+    base = RUNTIME.get("base_url", "")
+    if not job or not base:
+        log("[muse] failure could not be reported because job/base were not initialized")
+        return False
+    headers = {}
+    if RUNTIME.get("failure_token"):
+        headers["x-muse-failure"] = RUNTIME["failure_token"]
+    elif RUNTIME.get("runner_secret"):
+        headers["x-muse-runner"] = RUNTIME["runner_secret"]
+    elif RUNTIME.get("result_token"):
+        headers["x-muse-result"] = RUNTIME["result_token"]
+    else:
+        log("[muse] failure callback has no credential; set MUSE_RUNNER_SECRET or dispatch with a failure token")
+        return False
+    payload = error.payload() if isinstance(error, RunnerError) else {
+        "stage": "analysis", "code": "RUNNER_INTERNAL_ERROR", "message": clean(error, 700),
+        "source": "github_runner", "action": "Inspect the GitHub Actions log and rerun after fixing the runner error.",
+    }
+    for attempt in range(3):
+        try:
+            reply = api(f"{base}/v1/internal/jobs/{urllib.parse.quote(job, safe='')}/failure", data=payload, headers=headers, timeout=25,
+                stage="failure_reporting", code="FAILURE_REPORT_FAILED", action="Check Muse Hub/VPS connectivity and runner credentials.")
+            if reply.get("ok") is not True:
+                raise RunnerError("failure_reporting", "FAILURE_REPORT_FAILED", "Muse Hub did not confirm the failure report.", "muse_hub", "Check the VPS Muse service and retry the failure callback.")
+            log(f"[muse] failure reported: {payload['code']} ({payload['source']}/{payload['stage']})")
+            return True
+        except Exception as callback_error:  # noqa: BLE001 - the original failure is more important
+            log(f"[muse] failure callback attempt {attempt + 1} failed: {clean(callback_error, 500)}")
+            if attempt < 2:
+                time.sleep(2)
+    return False
+
+
+def run_main():
     started = time.time()
     try:
         main()
-    except SystemExit:
-        raise
-    except Exception as error:  # noqa: BLE001 - workflow log needs a clear one-line reason
-        print(f"[muse] failed: {error}", flush=True)
-        sys.exit(1)
+    except RunnerError as error:
+        log(f"[muse] {error.stage}/{error.code} ({error.source}): {error.message}")
+        if error.action:
+            log(f"[muse] action: {error.action}")
+        report_failure(error)
+        return 1
+    except SystemExit as error:
+        # argparse errors happen before main() can return a normal error. If the
+        # job was initialized, still send a structured callback to the Hub.
+        if RUNTIME.get("job_id"):
+            wrapped = RunnerError("runner_startup", "RUNNER_STARTUP_FAILED", f"The runner exited during startup: {clean(error, 200)}", "github_runner", "Check the workflow inputs and Python installation, then rerun.")
+            log(f"[muse] {wrapped.code}: {wrapped.message}")
+            report_failure(wrapped)
+        else:
+            log(f"[muse] startup exited: {clean(error, 200)}")
+        return int(error.code) if isinstance(error.code, int) else 1
+    except Exception as error:  # noqa: BLE001 - last-resort structured failure report
+        wrapped = RunnerError("analysis", "RUNNER_INTERNAL_ERROR", f"Unexpected GitHub runner error ({type(error).__name__}): {clean(error, 500)}", "github_runner", "Inspect the complete Actions log, fix the runner/worker error, and rerun; do not wait for the watchdog timeout.")
+        log(f"[muse] {wrapped.stage}/{wrapped.code} ({wrapped.source}): {wrapped.message}")
+        log(f"[muse] action: {wrapped.action}")
+        report_failure(wrapped)
+        return 1
     log(f"[muse] done in {round(time.time() - started, 1)}s")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_main())
