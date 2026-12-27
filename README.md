@@ -54,5 +54,7 @@ Required FFmpeg passes are checked for exit status and output files. A failed de
 - Standard GitHub-hosted `ubuntu-24.04` runners are used; FFmpeg is installed by the workflow rather than assumed to exist.
 - Results are delivered straight to the Hub. This repository keeps no analysis data.
 - Runner 1.2 uses portrait contact-sheet cells for vertical sources, preserves exact sheet timestamps,
-  reports transcript coverage separately from speech/voiced audio, names the ebur128 true peak as
-  `true_peak_dbtp`, and marks bounded cut/anomaly lists with whole-video totals.
+  reports cleaned non-overlapping speech-caption coverage separately from acoustic speech/voiced audio,
+  names the ebur128 true peak as `true_peak_dbtp`, and marks bounded cut/anomaly lists with whole-video
+  totals. Raw rolling word timings are not used for coverage; `speech_ratio` is only a deprecated alias
+  of the same cleaned coverage value.
