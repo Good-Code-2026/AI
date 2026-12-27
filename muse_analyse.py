@@ -28,8 +28,37 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-ANALYSIS_VERSION = "muse-runner/1.2.0"
-UA = "MediaHub-MuseRunner/1.2"
+ANALYSIS_VERSION = "muse-runner/1.3.0"
+UA = "MediaHub-MuseRunner/1.3"
+
+# Groq returns language names rather than consistently returning BCP-47 codes.
+# Keep the hint and the returned transcript in the same small code vocabulary.
+LANGUAGE_NAMES = {
+    "english": "en", "hindi": "hi", "persian": "fa", "farsi": "fa",
+    "arabic": "ar", "swedish": "sv", "german": "de", "french": "fr",
+    "spanish": "es", "castilian": "es", "italian": "it", "portuguese": "pt",
+    "russian": "ru", "japanese": "ja", "korean": "ko", "chinese": "zh",
+    "mandarin": "zh", "cantonese": "yue", "turkish": "tr", "dutch": "nl",
+    "polish": "pl", "ukrainian": "uk", "czech": "cs", "danish": "da",
+    "norwegian": "no", "finnish": "fi", "greek": "el", "hebrew": "he",
+    "hungarian": "hu", "romanian": "ro", "bengali": "bn", "tamil": "ta",
+    "telugu": "te", "kannada": "kn", "malayalam": "ml", "marathi": "mr",
+    "gujarati": "gu", "punjabi": "pa", "nepali": "ne", "thai": "th",
+    "vietnamese": "vi", "indonesian": "id", "swahili": "sw",
+}
+
+
+def language_code(value):
+    """Return a Groq-compatible base language code, or '' for unknown/auto."""
+    raw = str(value or "").strip().lower().replace("_", "-")
+    if not raw or raw in {"auto", "und", "unknown", "none", "null", "original"}:
+        return ""
+    raw = LANGUAGE_NAMES.get(raw, raw)
+    if re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*", raw):
+        return raw.split("-", 1)[0]
+    return ""
+
+
 SHORT_CUT_SECONDS = 5.0
 LONG_HOOK_SECONDS = 30.0
 
@@ -419,13 +448,15 @@ def sheet(path, times, workdir, name, cols, layout=None):
     return dest
 
 
-def groq_transcribe(media, segments, workdir):
+def groq_transcribe(media, segments, workdir, language=""):
     key = os.environ.get("GROQ_API_KEY", "").strip()
+    hint = language_code(language)
     if not key:
         return None, ["GROQ_API_KEY is missing, so no transcript could be made. Add the optional Groq secret if speech-to-text is required."]
     out = []
     word_timings = []
     warnings = []
+    detected_languages = []
     for index, (start, length) in enumerate(segments):
         audio = workdir / f"asr-{index}.mp3"
         run(["ffmpeg", "-y", "-v", "error", "-ss", str(start), "-t", str(length), "-i", str(media),
@@ -434,7 +465,7 @@ def groq_transcribe(media, segments, workdir):
         if not audio.is_file() or audio.stat().st_size < 1024:
             raise RunnerError("speech_audio", "FFMPEG_ANALYSIS_FAILED", "FFmpeg did not create a usable audio clip for speech-to-text.", "github_runner", "Check the FFmpeg audio extraction command and rerun; no partial transcript will be reported as complete.")
         try:
-            doc = groq_call(audio, key)
+            doc = groq_call(audio, key, hint)
         except urllib.error.HTTPError as err:
             err.read()
             if err.code in (401, 403):
@@ -445,6 +476,10 @@ def groq_transcribe(media, segments, workdir):
         except Exception as err:  # noqa: BLE001 - optional ASR is a warning, not a failed video analysis
             warnings.append(f"GROQ_CONNECTIVITY_FAILED: {clean(err, 180)}; the rest of the analysis can still be used.")
             continue
+        detected = language_code(doc.get("language"))
+        if detected:
+            detected_languages.append(detected)
+        before_count = len(out)
         for seg in doc.get("segments") or []:
             text = str(seg.get("text") or "").strip()
             if not text:
@@ -460,16 +495,20 @@ def groq_transcribe(media, segments, workdir):
                     word_timings.append({"start": round(word_start, 3), "end": round(word_end, 3), "text": text})
             except (AttributeError, TypeError, ValueError):
                 continue
-        if doc.get("language") and not out:
-            warnings.append("GROQ_EMPTY_RESULT: Groq returned no text; no transcript was attached.")
+        if len(out) == before_count:
+            warnings.append("GROQ_EMPTY_RESULT: Groq returned no text for a sampled clip; no transcript was attached for that clip.")
     if not out:
         return None, warnings
-    return {"language": "", "source": "groq_asr", "segments": out, "word_timings": word_timings}, warnings
+    detected_language = max(set(detected_languages), key=lambda value: (detected_languages.count(value), value)) if detected_languages else ""
+    return {"language": detected_language or hint, "source": "groq_asr", "segments": out, "word_timings": word_timings}, warnings
 
 
-def groq_call(audio_path, key):
+def groq_call(audio_path, key, language=""):
     boundary = "----museboundary7f3a"
     fields = {"model": "whisper-large-v3-turbo", "response_format": "verbose_json", "temperature": "0"}
+    hint = language_code(language)
+    if hint:
+        fields["language"] = hint
     parts = []
     for name, value in fields.items():
         parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
@@ -577,6 +616,9 @@ def main():
             raise RunnerError("ffprobe", "FFMPEG_PROBE_FAILED", "The video duration could not be determined.", "github_runner", "Check that the downloaded media is complete and ffprobe can read its duration.")
         is_short = profile == "short_screen"
         warnings = []
+        screening_context = ctx.get("screening") or {}
+        if is_short and screening_context.get("warning"):
+            warnings.append(clean(screening_context["warning"], 200))
 
         log(f"[muse] measuring ({round(duration, 1)}s, {info.get('width')}x{info.get('height')})")
         visual = visual_pass(media, duration, workdir)
@@ -594,14 +636,17 @@ def main():
 
         transcript = None
         if ctx.get("captions") and ctx["captions"].get("segments"):
-            transcript = {"language": ctx["captions"].get("language") or "", "source": ctx["captions"].get("source") or "youtube_captions",
+            transcript = {"language": ctx["captions"].get("language") or job.get("language") or "", "source": ctx["captions"].get("source") or "youtube_captions",
                           "segments": ctx["captions"]["segments"],
-                          "word_timings": ctx["captions"].get("word_timings") or []}
+                          "word_timings": ctx["captions"].get("word_timings") or [],
+                          "caption_cleaned": bool(ctx["captions"].get("caption_cleaned")),
+                          "total_segments": ctx["captions"].get("total_segments") or len(ctx["captions"]["segments"]),
+                          "truncated": bool(ctx["captions"].get("truncated"))}
             log(f"[muse] using {len(transcript['segments'])} YouTube caption segments")
         elif ctx.get("transcript_needed"):
             windows = [(0.0, duration)] if duration <= 120 else [(0.0, 60.0), (max(0.0, duration - 60.0), 60.0)]
             log("[muse] no captions; transcribing with Groq")
-            transcript, asr_warnings = groq_transcribe(media, windows, workdir)
+            transcript, asr_warnings = groq_transcribe(media, windows, workdir, job.get("language") or ctx.get("language") or "")
             warnings += asr_warnings
 
         hook_end = min(duration, SHORT_CUT_SECONDS if is_short else LONG_HOOK_SECONDS)
