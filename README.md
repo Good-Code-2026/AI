@@ -53,3 +53,6 @@ Required FFmpeg passes are checked for exit status and output files. A failed de
 - `workflow_dispatch` inputs are `job_id`, `base_url`, `profile`, `duration_sec`, and the Hub-generated, failure-only `failure_token`. The Hub API key and shared runner secret are not workflow inputs.
 - Standard GitHub-hosted `ubuntu-24.04` runners are used; FFmpeg is installed by the workflow rather than assumed to exist.
 - Results are delivered straight to the Hub. This repository keeps no analysis data.
+- Runner 1.2 uses portrait contact-sheet cells for vertical sources, preserves exact sheet timestamps,
+  reports transcript coverage separately from speech/voiced audio, names the ebur128 true peak as
+  `true_peak_dbtp`, and marks bounded cut/anomaly lists with whole-video totals.
