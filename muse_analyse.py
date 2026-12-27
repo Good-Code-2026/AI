@@ -28,8 +28,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-ANALYSIS_VERSION = "muse-runner/1.3.1"
-UA = "MediaHub-MuseRunner/1.3.1"
+ANALYSIS_VERSION = "muse-runner/1.4.0"
+UA = "MediaHub-MuseRunner/1.4.0"
 
 # Groq returns language names rather than consistently returning BCP-47 codes.
 # Keep the hint and the returned transcript in the same small code vocabulary.
