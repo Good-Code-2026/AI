@@ -256,29 +256,46 @@ def dedupe(values):
     return out
 
 
-def covered_seconds(items, duration):
-    """Union of timed transcript intervals, never double-counting overlaps.
+def _non_speech_marker(text):
+    """Fallback for old runner payloads that lack the Hub speech flag."""
+    value = re.sub(r"<[^>]*>", " ", str(text or "")).strip()
+    if len(value) < 2 or value[0] not in "[({<" or value[-1] not in "])}>":
+        return False
+    value = value[1:-1].replace("♪", " ").replace("♫", " ").strip()
+    # Both useful events (applause/laughter) and generic music/SFX markers are
+    # non-speech for coverage.  Unknown bracketed text is left as speech.
+    return bool(re.search(
+        r"music|musical|song|singing|sound|sfx|silence|inaudible|unintelligible|"
+        r"crosstalk|noise|ambience|applause|laughter|cheering|cheers|crying|gasp|"
+        r"snicker|chuckle|bell|ding|beep|संगीत|गाना|ध्वनि|आवाज़|शोर|हँसी|तालियाँ|रोना|घंटी",
+        value, re.IGNORECASE))
 
-    Word timings are preferable when ASR/captions provide them.  A caption
-    segment can cover music or a long pause, so segment coverage is explicitly
-    called transcript coverage rather than speech or voiced coverage.
+
+def covered_seconds(items, duration):
+    """Union of cleaned, non-overlapping *speech caption* intervals.
+
+    Raw word timings are intentionally not preferred: rolling JSON3 windows
+    can repeat those words.  The Hub cleans YouTube segments before this
+function runs; the marker fallback also protects older runner payloads.
+    This is transcript timing coverage, not an acoustic speech/VAD measurement.
     """
+    try:
+        duration = float(duration)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(duration) or duration <= 0:
+        return 0.0
     intervals = []
-    # If a word-timing list is present but malformed/empty, fall back to the
-    # segment timings instead of reporting a misleading zero coverage.
-    for source in (items.get("word_timings"), items.get("segments")):
-        if not source:
+    for item in items.get("segments") or []:
+        if not isinstance(item, dict) or item.get("speech") is False or _non_speech_marker(item.get("text")):
             continue
-        for item in source:
-            try:
-                start = max(0.0, float(item.get("start") or 0))
-                end = min(duration, float(item.get("end") or start))
-            except (AttributeError, TypeError, ValueError):
-                continue
-            if end > start:
-                intervals.append((start, end))
-        if intervals:
-            break
+        try:
+            start = max(0.0, float(item.get("start") or 0))
+            end = min(duration, float(item.get("end") or start))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if end > start:
+            intervals.append((start, end))
     if not intervals:
         return 0.0
     intervals.sort()
@@ -623,8 +640,9 @@ def main():
                             "orientation": layout["orientation"],
                             "cell_width": layout["width"], "cell_height": layout["height"]}
 
-        # This is coverage by transcript timings, not a claim about how much
-        # audio was speech.  Word timings are used when they really exist.
+        # Coverage is the union of cleaned speech caption intervals.  It is
+        # not a claim about acoustic speech/VAD, and raw word timings are not
+        # allowed to reintroduce rolling duplicates.
         transcript_sec = covered_seconds(transcript or {}, duration) if transcript else 0.0
         transcript_coverage = round(transcript_sec / duration, 4) if transcript and duration else None
 
@@ -644,7 +662,8 @@ def main():
                 "static_ratio": round(freeze_sec / duration, 4) if duration else 0,
                 "silence_ratio": round(silence_sec / duration, 4) if duration else 0,
                 "transcript_coverage_ratio": transcript_coverage,
-                # Deprecated aliases remain for consumers of runner/1.1 reports.
+                # Deprecated compatibility alias for the same cleaned speech
+                # caption coverage; it is not a voiced-audio measurement.
                 "speech_ratio": transcript_coverage if transcript_coverage is not None else 0,
                 "loudness_lufs": audio.get("loudness_lufs"),
                 "true_peak_dbtp": audio.get("true_peak_dbtp"),
