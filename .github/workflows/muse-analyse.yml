@@ -1,8 +1,11 @@
 name: Muse video analysis
 
 # Runs one video analysis for the Muse API in the Media Hub.
-# The Hub never sends secrets as workflow inputs: this job fetches a short-lived
-# signed media link, then posts its report back with a per-job token.
+# The Hub never sends its API key or the shared runner secret as workflow inputs.
+# A separate per-job failure token is limited to the failure endpoint, so even a
+# bad/missing shared secret cannot prevent the Hub from learning about the failure.
+# Every failure, including checkout/tool provisioning failures, gets a final
+# callback which does not depend on muse_analyse.py having started.
 
 on:
   workflow_dispatch:
@@ -12,7 +15,7 @@ on:
         required: true
         type: string
       base_url:
-        description: "Public base URL of the analysis API (e.g. https://ai.example.com)"
+        description: "Public HTTPS base URL of the analysis API (e.g. https://ai.example.com)"
         required: true
         type: string
       profile:
@@ -24,6 +27,11 @@ on:
         description: "Known duration in seconds (0 = unknown)"
         required: false
         default: "0"
+        type: string
+      failure_token:
+        description: "Per-job token limited to the failure callback; not the Hub API key"
+        required: false
+        default: ""
         type: string
 
 permissions:
@@ -37,31 +45,151 @@ jobs:
   analyse:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      MUSE_JOB_ID: ${{ inputs.job_id }}
+      MUSE_BASE_URL: ${{ inputs.base_url }}
+      MUSE_RUNNER_SECRET: ${{ secrets.MUSE_RUNNER_SECRET }}
+      MUSE_FAILURE_TOKEN: ${{ inputs.failure_token }}
     steps:
       - name: Checkout
+        id: checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+          persist-credentials: false
 
-      - name: Check tools
+      - name: Set up Python
+        id: setup_python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # ubuntu-24.04 images can change. Install explicitly instead of assuming
+      # that ffmpeg/ffprobe happen to be present on the Actions runner.
+      - name: Install FFmpeg
+        id: install_ffmpeg
         run: |
           set -euo pipefail
-          ffmpeg -version | head -n 1
-          ffprobe -version | head -n 1
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version 2>&1 | sed -n '1p'
+          ffprobe -version 2>&1 | sed -n '1p'
+
+      - name: Check tools
+        id: check_tools
+        run: |
+          set -euo pipefail
+          command -v python3
+          command -v ffmpeg
+          command -v ffprobe
           python3 --version
+          ffmpeg -version 2>&1 | sed -n '1p'
+          ffprobe -version 2>&1 | sed -n '1p'
 
       - name: Analyse
+        id: analyse
         env:
-          MUSE_JOB_ID: ${{ inputs.job_id }}
-          MUSE_BASE_URL: ${{ inputs.base_url }}
           MUSE_PROFILE: ${{ inputs.profile }}
           MUSE_DURATION: ${{ inputs.duration_sec }}
-          MUSE_RUNNER_SECRET: ${{ secrets.MUSE_RUNNER_SECRET }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: |
           set -euo pipefail
           if [ -z "${MUSE_RUNNER_SECRET:-}" ]; then
-            echo "::error::The MUSE_RUNNER_SECRET secret is missing on this repository."
+            echo "::error::MUSE_RUNNER_SECRET is missing. Use the Muse setup page to write the workflow and secrets, then rerun."
             exit 1
           fi
           python3 muse_analyse.py --job "${MUSE_JOB_ID}" --base "${MUSE_BASE_URL%/}" --profile "${MUSE_PROFILE}" --duration "${MUSE_DURATION}"
+
+      # This step is intentionally inline: it must work when checkout, setup-python,
+      # or the Install FFmpeg step failed and muse_analyse.py was never executed.
+      # The Hub keeps the first specific failure, so this is only a fallback when
+      # the Python worker could not send its own more detailed report.
+      - name: Report workflow failure to Muse
+        if: ${{ failure() }}
+        env:
+          FAILURE_JOB_ID: ${{ inputs.job_id }}
+          FAILURE_BASE_URL: ${{ inputs.base_url }}
+          FAILURE_RUNNER_SECRET: ${{ secrets.MUSE_RUNNER_SECRET }}
+          FAILURE_TOKEN: ${{ inputs.failure_token }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SETUP_PYTHON_OUTCOME: ${{ steps.setup_python.outcome }}
+          INSTALL_FFMPEG_OUTCOME: ${{ steps.install_ffmpeg.outcome }}
+          CHECK_TOOLS_OUTCOME: ${{ steps.check_tools.outcome }}
+          ANALYSE_OUTCOME: ${{ steps.analyse.outcome }}
+        run: |
+          set -uo pipefail
+          python3 - <<'PYFAILURE'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          job = os.environ.get("FAILURE_JOB_ID", "").strip()
+          base = os.environ.get("FAILURE_BASE_URL", "").rstrip("/")
+          secret = os.environ.get("FAILURE_RUNNER_SECRET", "")
+          failure_token = os.environ.get("FAILURE_TOKEN", "").strip()
+          outcomes = {
+              "checkout": os.environ.get("CHECKOUT_OUTCOME", ""),
+              "setup_python": os.environ.get("SETUP_PYTHON_OUTCOME", ""),
+              "install_ffmpeg": os.environ.get("INSTALL_FFMPEG_OUTCOME", ""),
+              "check_tools": os.environ.get("CHECK_TOOLS_OUTCOME", ""),
+              "analyse": os.environ.get("ANALYSE_OUTCOME", ""),
+          }
+          failed = next((name for name in ("checkout", "setup_python", "install_ffmpeg", "check_tools", "analyse") if outcomes.get(name) == "failure"), "workflow")
+          if failed in ("install_ffmpeg", "check_tools"):
+              stage = "tool_provisioning"
+              code = "TOOL_PROVISIONING_FAILED"
+              message = "FFmpeg, ffprobe, or Python could not be provisioned on the GitHub Actions runner. The workflow could not start the analysis."
+              action = "Check the Install FFmpeg and Check tools steps, Ubuntu apt repository access, and the runner PATH; then rerun the workflow."
+          elif failed == "checkout":
+              stage = "checkout"
+              code = "RUNNER_CHECKOUT_FAILED"
+              message = "The GitHub Actions runner could not check out the Muse worker repository."
+              action = "Check repository visibility, the workflow branch/ref, and GitHub Actions permissions; then rerun."
+          elif failed == "setup_python":
+              stage = "tool_provisioning"
+              code = "TOOL_PROVISIONING_FAILED"
+              message = "The GitHub Actions Python setup step failed before the Muse worker started."
+              action = "Check the setup-python step and Python 3.11 availability on ubuntu-24.04, then rerun."
+          elif failed == "analyse":
+              stage = "analysis"
+              code = "RUNNER_ANALYSIS_FAILED"
+              message = "The Muse Python step failed before it could report a more specific error. See the Actions log for the exact stage and command error."
+              action = "Open the Analyse step log, fix the reported runner/worker error, and rerun; do not wait for the Hub watchdog timeout."
+          else:
+              stage = "workflow"
+              code = "RUNNER_WORKFLOW_FAILED"
+              message = "The GitHub Actions Muse workflow failed before delivering an analysis result."
+              action = "Inspect the failed Actions step and the final failure-callback log, then rerun."
+          payload = {"stage": stage, "code": code, "message": message, "source": "github_runner", "action": action}
+          parts = urllib.parse.urlsplit(base)
+          if not job or parts.scheme not in ("http", "https") or not parts.netloc or parts.username or parts.password or (not secret and not failure_token):
+              print("Muse failure callback could not run: job, an HTTP(S) base URL, and a runner/failure credential are required; see the Actions log.", flush=True)
+              raise SystemExit(0)
+          headers = {"Content-Type": "application/json", "User-Agent": "MediaHub-MuseRunner/1.1"}
+          if failure_token:
+              headers["x-muse-failure"] = failure_token
+          else:
+              headers["x-muse-runner"] = secret
+          request = urllib.request.Request(
+              base + "/v1/internal/jobs/" + urllib.parse.quote(job, safe="") + "/failure",
+              data=json.dumps(payload).encode("utf-8"), method="POST", headers=headers)
+          for attempt in range(3):
+              try:
+                  with urllib.request.urlopen(request, timeout=25) as response:
+                      reply = json.loads(response.read().decode("utf-8") or "{}")
+                  if reply.get("ok") is not True:
+                      raise RuntimeError("Muse did not confirm the failure report")
+                  print("Muse workflow failure reported: %s/%s (%s)" % (stage, code, failed), flush=True)
+                  break
+              except urllib.error.HTTPError as error:
+                  error.read()
+                  print("Muse failure callback HTTP %s (attempt %s)" % (error.code, attempt + 1), flush=True)
+              except Exception as error:
+                  print("Muse failure callback could not reach Muse Hub/VPS (attempt %s): %s" % (attempt + 1, str(error)[:240]), flush=True)
+              if attempt < 2:
+                  time.sleep(2)
+          PYFAILURE
+          exit 0
