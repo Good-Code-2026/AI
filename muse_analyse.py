@@ -28,8 +28,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-ANALYSIS_VERSION = "muse-runner/1.1.0"
-UA = "MediaHub-MuseRunner/1.1"
+ANALYSIS_VERSION = "muse-runner/1.2.0"
+UA = "MediaHub-MuseRunner/1.2"
 SHORT_CUT_SECONDS = 5.0
 LONG_HOOK_SECONDS = 30.0
 
@@ -243,7 +243,9 @@ def audio_pass(path):
         peak = float(m.group(1))
     if loudness is None or peak is None:
         raise RunnerError("ffmpeg_analysis", "FFMPEG_ANALYSIS_FAILED", "FFmpeg did not produce a complete ebur128 loudness/peak summary; refusing to report partial audio metrics.", "github_runner", "Check the FFmpeg build and the complete Actions log, then rerun the analysis.")
-    return {"silence": silence, "loudness_lufs": loudness, "peak_dbfs": peak}
+    # ebur128's ``peak=true`` summary is the *true* peak, not the sample peak.
+    # Keep the old key as a deprecated alias for older Hub consumers.
+    return {"silence": silence, "loudness_lufs": loudness, "true_peak_dbtp": peak, "peak_dbfs": peak}
 
 
 def dedupe(values):
@@ -252,6 +254,97 @@ def dedupe(values):
         if not out or value - out[-1] > 0.2:
             out.append(value)
     return out
+
+
+def covered_seconds(items, duration):
+    """Union of timed transcript intervals, never double-counting overlaps.
+
+    Word timings are preferable when ASR/captions provide them.  A caption
+    segment can cover music or a long pause, so segment coverage is explicitly
+    called transcript coverage rather than speech or voiced coverage.
+    """
+    intervals = []
+    # If a word-timing list is present but malformed/empty, fall back to the
+    # segment timings instead of reporting a misleading zero coverage.
+    for source in (items.get("word_timings"), items.get("segments")):
+        if not source:
+            continue
+        for item in source:
+            try:
+                start = max(0.0, float(item.get("start") or 0))
+                end = min(duration, float(item.get("end") or start))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if end > start:
+                intervals.append((start, end))
+        if intervals:
+            break
+    if not intervals:
+        return 0.0
+    intervals.sort()
+    total = 0.0
+    cur_start, cur_end = intervals[0]
+    for start, end in intervals[1:]:
+        if start <= cur_end:
+            cur_end = max(cur_end, end)
+        else:
+            total += cur_end - cur_start
+            cur_start, cur_end = start, end
+    return round(total + cur_end - cur_start, 3)
+
+
+def evenly_pick(values, limit):
+    """Keep a bounded list without silently keeping only the video's beginning."""
+    if len(values) <= limit:
+        return list(values)
+    if limit <= 0:
+        return []
+    if limit == 1:
+        return [values[0]]
+    picked = []
+    for i in range(limit):
+        index = round(i * (len(values) - 1) / (limit - 1))
+        value = values[index]
+        if value not in picked:
+            picked.append(value)
+    return picked
+
+
+def select_anomalies(anomalies, duration, limit=40):
+    """Select severe examples in time buckets across the whole video.
+
+    The public summary is small, but the totals still describe every detected
+    event.  Round-robin buckets prevent a long run of one kind at the start from
+    hiding black/freeze/silence events near the end.
+    """
+    if limit <= 0:
+        return []
+    if len(anomalies) <= limit:
+        return sorted(anomalies, key=lambda a: a["start"])
+    # Never use more buckets than the output can show; otherwise a small
+    # summary could omit the final buckets entirely.
+    bucket_count = min(12, limit)
+    buckets = [[] for _ in range(bucket_count)]
+    for anomaly in anomalies:
+        if duration > 0:
+            index = min(bucket_count - 1, max(0, int(float(anomaly["start"]) / duration * bucket_count)))
+        else:
+            index = 0
+        buckets[index].append(anomaly)
+    for bucket in buckets:
+        bucket.sort(key=lambda a: (-(float(a.get("end") or a["start"]) - float(a["start"])), a["start"]))
+    picked = []
+    while len(picked) < limit:
+        added = False
+        for bucket in buckets:
+            if bucket:
+                picked.append(bucket.pop(0))
+                added = True
+                if len(picked) == limit:
+                    break
+        if not added:
+            break
+    return sorted(picked, key=lambda a: a["start"])
 
 
 def pct(values, part):
@@ -271,6 +364,17 @@ def spread(start, end, count):
     return [round(start + span * (i + 0.5) / count, 3) for i in range(count)]
 
 
+def sheet_layout(width, height):
+    """Use portrait cells for portrait sources; never pillarbox a Short tiny."""
+    try:
+        portrait = float(height) > float(width) and float(width) > 0
+    except (TypeError, ValueError):
+        portrait = False
+    if portrait:
+        return {"orientation": "portrait", "width": 270, "height": 480}
+    return {"orientation": "landscape", "width": 480, "height": 270}
+
+
 def grab(path, time_sec, dest, width=480, height=270):
     run(["ffmpeg", "-y", "-v", "error", "-ss", str(max(0.0, time_sec)), "-i", str(path), "-frames:v", "1",
          "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black",
@@ -279,11 +383,12 @@ def grab(path, time_sec, dest, width=480, height=270):
         raise RunnerError("contact_sheets", "FFMPEG_SHEET_FAILED", f"FFmpeg did not create the requested frame at {time_sec}s.", "github_runner", "Check the FFmpeg frame extraction errors in the Actions log and rerun.")
 
 
-def sheet(path, times, workdir, name, cols):
+def sheet(path, times, workdir, name, cols, layout=None):
+    layout = layout or sheet_layout(640, 360)
     cells = []
     for i, t in enumerate(times):
         cell = workdir / f"{name}-{i:02d}.jpg"
-        grab(path, t, cell)
+        grab(path, t, cell, layout["width"], layout["height"])
         cells.append(cell)
     if len(cells) != len(times) or not cells:
         raise RunnerError("contact_sheets", "FFMPEG_SHEET_FAILED", "Not every requested contact-sheet frame was produced.", "github_runner", "Do not accept a partial contact sheet; fix FFmpeg and rerun.")
@@ -302,6 +407,7 @@ def groq_transcribe(media, segments, workdir):
     if not key:
         return None, ["GROQ_API_KEY is missing, so no transcript could be made. Add the optional Groq secret if speech-to-text is required."]
     out = []
+    word_timings = []
     warnings = []
     for index, (start, length) in enumerate(segments):
         audio = workdir / f"asr-{index}.mp3"
@@ -328,11 +434,20 @@ def groq_transcribe(media, segments, workdir):
                 continue
             out.append({"start": round(float(seg.get("start") or 0) + start, 3),
                         "end": round(float(seg.get("end") or 0) + start, 3), "text": text})
+        for word in doc.get("words") or []:
+            try:
+                text = str(word.get("word") or word.get("text") or "").strip()
+                word_start = float(word.get("start") or 0) + start
+                word_end = float(word.get("end") or word_start - start) + start
+                if text and word_end > word_start:
+                    word_timings.append({"start": round(word_start, 3), "end": round(word_end, 3), "text": text})
+            except (AttributeError, TypeError, ValueError):
+                continue
         if doc.get("language") and not out:
             warnings.append("GROQ_EMPTY_RESULT: Groq returned no text; no transcript was attached.")
     if not out:
         return None, warnings
-    return {"language": "", "source": "groq_asr", "segments": out}, warnings
+    return {"language": "", "source": "groq_asr", "segments": out, "word_timings": word_timings}, warnings
 
 
 def groq_call(audio_path, key):
@@ -451,7 +566,7 @@ def main():
         if info.get("has_audio"):
             audio = audio_pass(media)
         else:
-            audio = {"silence": [], "loudness_lufs": None, "peak_dbfs": None}
+            audio = {"silence": [], "loudness_lufs": None, "true_peak_dbtp": None, "peak_dbfs": None}
             warnings.append("No audio stream was present; audio metrics are unavailable.")
 
         cuts = visual["cuts"]
@@ -463,7 +578,8 @@ def main():
         transcript = None
         if ctx.get("captions") and ctx["captions"].get("segments"):
             transcript = {"language": ctx["captions"].get("language") or "", "source": ctx["captions"].get("source") or "youtube_captions",
-                          "segments": ctx["captions"]["segments"]}
+                          "segments": ctx["captions"]["segments"],
+                          "word_timings": ctx["captions"].get("word_timings") or []}
             log(f"[muse] using {len(transcript['segments'])} YouTube caption segments")
         elif ctx.get("transcript_needed"):
             windows = [(0.0, duration)] if duration <= 120 else [(0.0, 60.0), (max(0.0, duration - 60.0), 60.0)]
@@ -479,8 +595,9 @@ def main():
             # the real duration instead of requesting frames after EOF.
             body_start = max(0.0, duration - min(1.0, duration * 0.25))
         body_times = spread(body_start, duration, 12)
-        hook = sheet(media, hook_times, workdir, "hook", 4)
-        body = sheet(media, body_times, workdir, "body", 4)
+        layout = sheet_layout(info.get("width"), info.get("height"))
+        hook = sheet(media, hook_times, workdir, "hook", 4, layout)
+        body = sheet(media, body_times, workdir, "body", 4, layout)
 
         anomalies = []
         for start, end in visual["black"]:
@@ -493,15 +610,23 @@ def main():
             if end and end - start >= 1.5:
                 anomalies.append({"kind": "silence", "start": start, "end": end, "note": "no sound"})
         anomalies.sort(key=lambda a: a["start"])
+        anomaly_totals = {}
+        for anomaly in anomalies:
+            kind = str(anomaly.get("kind") or "unknown")
+            anomaly_totals[kind] = anomaly_totals.get(kind, 0) + 1
+        selected_anomalies = select_anomalies(anomalies, duration, 40)
 
         sheets = {}
         for slot, path in (("hook", hook), ("body", body)):
             sheets[slot] = {"base64": base64.b64encode(path.read_bytes()).decode("ascii"),
-                            "times": hook_times if slot == "hook" else body_times}
+                            "times": hook_times if slot == "hook" else body_times,
+                            "orientation": layout["orientation"],
+                            "cell_width": layout["width"], "cell_height": layout["height"]}
 
-        speech_sec = 0.0
-        if transcript:
-            speech_sec = sum(max(0.0, float(s["end"]) - float(s["start"])) for s in transcript["segments"])
+        # This is coverage by transcript timings, not a claim about how much
+        # audio was speech.  Word timings are used when they really exist.
+        transcript_sec = covered_seconds(transcript or {}, duration) if transcript else 0.0
+        transcript_coverage = round(transcript_sec / duration, 4) if transcript and duration else None
 
         result = {
             "schema": ANALYSIS_VERSION,
@@ -518,16 +643,23 @@ def main():
                 "shot_p90_sec": pct(shot_lengths, 0.9),
                 "static_ratio": round(freeze_sec / duration, 4) if duration else 0,
                 "silence_ratio": round(silence_sec / duration, 4) if duration else 0,
-                "speech_ratio": round(speech_sec / duration, 4) if duration else 0,
+                "transcript_coverage_ratio": transcript_coverage,
+                # Deprecated aliases remain for consumers of runner/1.1 reports.
+                "speech_ratio": transcript_coverage if transcript_coverage is not None else 0,
                 "loudness_lufs": audio.get("loudness_lufs"),
-                "peak_dbfs": audio.get("peak_dbfs"),
+                "true_peak_dbtp": audio.get("true_peak_dbtp"),
+                "peak_dbfs": audio.get("true_peak_dbtp"),
                 "black_seconds": round(black_sec, 3),
                 "freeze_seconds": round(freeze_sec, 3),
                 "fps": info.get("fps"),
                 "sampled_fps": visual.get("sample_fps"),
             },
-            "cuts": cuts[:400],
-            "anomalies": anomalies[:40],
+            "cuts": evenly_pick(cuts, 400),
+            "cuts_truncated": len(cuts) > 400,
+            "anomalies": selected_anomalies,
+            "anomalies_truncated": len(selected_anomalies) < len(anomalies),
+            "anomaly_total": len(anomalies),
+            "anomaly_totals": anomaly_totals,
             "transcript": transcript,
             "sheets": sheets,
             "warnings": warnings + ([] if transcript else ["No transcript: no YouTube captions and no speech-to-text result."]),
